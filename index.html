@@ -1622,12 +1622,31 @@ ${wordListStr}`;
       if (cmd) cmd.textContent = `ffmpeg -i "${name}.wav" -c:a wmav2 "${name}.wma"`;
     }
 
+    // iOS Safari는 다운로드를 처리하기 전에 blob: URL을 회수하면
+    // 'WebKitBlobResource 오류 1'을 낸다. <a>를 문서에 붙여 두고 60초 동안 URL을 살려 둔 뒤 정리한다.
+    function triggerDownloadFromUrl(url, filename, shouldRevoke = false) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        if (shouldRevoke) URL.revokeObjectURL(url);
+      }, 60000);
+    }
+
+    function triggerBlobDownload(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      triggerDownloadFromUrl(url, filename, true);
+    }
+
     function downloadWav() {
       if (!state.wavUrl) return;
-      const a = document.createElement('a');
-      a.href = state.wavUrl;
-      a.download = `${getExportBaseName('vocab_podcast')}.wav`;
-      a.click();
+      // 재생기(src)에 물려 있는 URL이라 회수하면 안 된다.
+      triggerDownloadFromUrl(state.wavUrl, `${getExportBaseName('vocab_podcast')}.wav`);
     }
 
     function downloadMp3() {
@@ -1648,13 +1667,8 @@ ${wordListStr}`;
       const endBuf = mp3encoder.flush();
       if (endBuf.length > 0) mp3Data.push(endBuf);
 
-      const blob = new Blob(mp3Data, { type: 'audio/mp3' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${getExportBaseName('vocab_podcast')}.mp3`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      const blob = new Blob(mp3Data, { type: 'audio/mpeg' });
+      triggerBlobDownload(blob, `${getExportBaseName('vocab_podcast')}.mp3`);
     }
 
     function copyTextFallback(text, msg) {
@@ -1900,12 +1914,7 @@ ${wordListStr}`;
         exportedAt: new Date().toISOString()
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${title}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      triggerBlobDownload(blob, `${title}.json`);
       showToast('백업 JSON 파일을 저장했습니다.');
     }
 
@@ -2093,7 +2102,10 @@ ${wordListStr}`;
             jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
             pagebreak: { mode: ['css', 'legacy'], before: '.page-break' }
           };
-          await html2pdf().set(opt).from(element).save();
+          // .save()는 iOS Safari에서 jsPDF의 blob 처리 때문에 'WebKitBlobResource 오류 1'을 낸다.
+          // Blob으로 직접 받아 우리 쪽 다운로드 헬퍼로 저장한다.
+          const pdfBlob = await html2pdf().set(opt).from(element).outputPdf('blob');
+          triggerBlobDownload(pdfBlob, `${rawTitle}.pdf`);
           showToast(`${rawTitle}.pdf 파일을 저장했습니다.`);
         } catch (err) {
           showToast(`PDF 저장 오류: ${err.message}`);
