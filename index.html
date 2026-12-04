@@ -603,7 +603,7 @@
       ttsModel: 'gemini-3.8-flash-tts',
       images: [], // { name, mimeType, base64 }
       words: [],  // { id, word, pos, en_def, ko_meaning, example }
-      shuffledWords: [],
+      shuffledQuestions: [], // 시험지 출제 순서 (뜻 단위): [{ wi, si, word }]
       isRetest: false,
       discoveredTextModels: null,
       discoveredTtsModels: null,
@@ -1144,19 +1144,45 @@ ${rawText ? 'Text input:\n' + rawText : ''}`
     }
 
     // ---------- Step 2: PDF Preview ----------
-    function shuffleWordsArray(list) {
-      const arr = list.map((w) => ({ ...w }));
-      for (let i = arr.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-      }
-      return arr;
+    // 시험지는 '단어'가 아니라 '뜻(sense)' 단위로 출제한다.
+    // 한 단어에 뜻이 여러 개면 뜻마다 번호와 답안 줄이 하나씩 따로 생긴다.
+    function getQuestionSlots() {
+      const slots = [];
+      state.words.forEach((rawW, wi) => {
+        const w = normalizeWordItem(rawW, wi);
+        w.senses.forEach((s, si) => slots.push({ wi, si, word: w.word }));
+      });
+      return slots;
     }
 
-    function ensureShuffledWords(forceReshuffle = false) {
-      if (forceReshuffle || state.shuffledWords.length !== state.words.length) {
-        state.shuffledWords = shuffleWordsArray(state.words);
+    function ensureShuffledQuestions(forceReshuffle = false) {
+      const slots = getQuestionSlots();
+      const valid = state.shuffledQuestions.length === slots.length
+        && state.shuffledQuestions.every((q) => {
+          const w = state.words[q.wi];
+          return w && q.si >= 0 && q.si < normalizeWordItem(w, q.wi).senses.length;
+        });
+      if (!forceReshuffle && valid) return state.shuffledQuestions;
+
+      // 뜻 단위로 섞는다.
+      const pool = slots;
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
       }
+      // 같은 단어의 여러 뜻이 위아래로 붙어 정답을 알려주는 힌트가 되지 않도록 흩뿌린다.
+      const out = [];
+      while (pool.length) {
+        let pick = 0;
+        const prevWord = out.length ? out[out.length - 1].word : '';
+        if (prevWord && pool[0].word === prevWord) {
+          const alt = pool.findIndex((q) => q.word !== prevWord);
+          if (alt !== -1) pick = alt;
+        }
+        out.push(pool.splice(pick, 1)[0]);
+      }
+      state.shuffledQuestions = out;
+      return state.shuffledQuestions;
     }
 
     // ---------- PDF A4 한 장 맞춤 ----------
@@ -1231,14 +1257,31 @@ ${rawText ? 'Text input:\n' + rawText : ''}`
 
       const isStudyOnly = mode === 'study_only';
       const isRetestMode = mode === 'retest_only' || state.isRetest;
-      if (!isStudyOnly) ensureShuffledWords(false);
 
-      const activeWords = isStudyOnly ? state.words : state.shuffledWords;
+      // 단어장(study_only)은 기존처럼 단어별 행을 유지하고,
+      // 시험지(test_only·retest_only)는 뜻 1개 = 문항 1개로 펼친다.
+      const activeWords = isStudyOnly ? state.words : [];
+      let questions = [];
+      if (!isStudyOnly) {
+        const order = ensureShuffledQuestions(false);
+        questions = order.map((q) => {
+          const w = normalizeWordItem(state.words[q.wi], q.wi);
+          return { word: w.word, sense: w.senses[q.si] || { pos: '', en_def: '', ko_meaning: '', example: '' } };
+        });
+      }
+      const totalQuestions = questions.length;
       const displayTitle = isRetestMode && !/retest/i.test(baseTitle) ? `${baseTitle} (Retest)` : baseTitle;
 
-      const half = Math.ceil(total / 2);
-      const leftWords = activeWords.slice(0, half);
-      const rightWords = activeWords.slice(half);
+      const half = Math.ceil(totalQuestions / 2);
+      const leftQuestions = questions.slice(0, half);
+      const rightQuestions = questions.slice(half);
+
+      const questionItemHtml = (q, num) => `
+        <div class="pdf-item">
+          <p><span class="pdf-num">${num}.</span> ${escapeHtml(q.sense.pos)} ${escapeHtml(q.sense.en_def)}</p>
+          <div class="pdf-answer-line"></div>
+        </div>
+      `;
 
       const testBlock = `
         <div class="pdf-doc">
@@ -1246,37 +1289,15 @@ ${rawText ? 'Text input:\n' + rawText : ''}`
             <h2 class="pdf-title">${escapeHtml(displayTitle)}</h2>
             <div class="pdf-meta">
               <div>Name: ______________________</div>
-              <div>Score: ____________ / ${total}</div>
+              <div>Score: ____________ / ${totalQuestions}</div>
             </div>
           </div>
           <div class="pdf-grid">
             <div class="pdf-col">
-              ${leftWords.map((rawW, i) => {
-                const w = normalizeWordItem(rawW, i);
-                const defHtml = w.senses.map((s, sIdx) =>
-                  `${w.senses.length > 1 ? `(${sIdx + 1}) ` : ''}${escapeHtml(s.pos)} ${escapeHtml(s.en_def)}`
-                ).join('<br/>');
-                return `
-                  <div class="pdf-item">
-                    <p><span class="pdf-num">${i + 1}.</span> ${defHtml}</p>
-                    <div class="pdf-answer-line"></div>
-                  </div>
-                `;
-              }).join('')}
+              ${leftQuestions.map((q, i) => questionItemHtml(q, i + 1)).join('')}
             </div>
             <div class="pdf-col">
-              ${rightWords.map((rawW, i) => {
-                const w = normalizeWordItem(rawW, half + i);
-                const defHtml = w.senses.map((s, sIdx) =>
-                  `${w.senses.length > 1 ? `(${sIdx + 1}) ` : ''}${escapeHtml(s.pos)} ${escapeHtml(s.en_def)}`
-                ).join('<br/>');
-                return `
-                  <div class="pdf-item">
-                    <p><span class="pdf-num">${half + i + 1}.</span> ${defHtml}</p>
-                    <div class="pdf-answer-line"></div>
-                  </div>
-                `;
-              }).join('')}
+              ${rightQuestions.map((q, i) => questionItemHtml(q, half + i + 1)).join('')}
             </div>
           </div>
         </div>
@@ -1864,7 +1885,7 @@ ${wordListStr}`;
       if (!item) return;
 
       state.words = (item.words || []).map((w) => ({ ...w }));
-      state.shuffledWords = [];
+      state.shuffledQuestions = [];
       state.isRetest = false;
       const loadedPdfTitle = item.pdfTitle || item.title || 'Vocabulary Test';
       document.getElementById('pdfTitleInput').value = loadedPdfTitle;
@@ -1925,7 +1946,7 @@ ${wordListStr}`;
         const data = JSON.parse(text);
         if (!Array.isArray(data.words)) throw new Error('올바른 단어장 백업 파일이 아닙니다.');
         state.words = data.words;
-        state.shuffledWords = [];
+        state.shuffledQuestions = [];
         state.isRetest = false;
         if (data.title) {
           document.getElementById('pdfTitleInput').value = data.title;
@@ -2058,8 +2079,8 @@ ${wordListStr}`;
         const val = e.target.value;
         if (val === 'retest_only') {
           state.isRetest = true;
-          ensureShuffledWords(true);
-          showToast('Retest용으로 단어 순서를 새로 섞었습니다.');
+          ensureShuffledQuestions(true);
+          showToast('Retest용으로 문제 순서를 새로 섞었습니다.');
         } else {
           state.isRetest = false;
         }
@@ -2073,9 +2094,9 @@ ${wordListStr}`;
         state.isRetest = true;
         const sel = document.getElementById('pdfModeSelect');
         if (sel.value === 'study_only' || sel.value === 'test_only') sel.value = 'retest_only';
-        ensureShuffledWords(true);
+        ensureShuffledQuestions(true);
         renderPdfPreview();
-        showToast('단어 순서를 랜덤으로 다시 섞었습니다!');
+        showToast('문제 순서를 랜덤으로 다시 섞었습니다!');
       });
       document.getElementById('printPdfBtn').addEventListener('click', async () => {
         if (state.words.length === 0) {
